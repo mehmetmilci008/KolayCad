@@ -1,0 +1,43 @@
+name: KolayCAD Windows EXE
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Build
+        run: >
+          pyinstaller --noconfirm --clean --onefile --windowed --name KolayCAD
+          --icon kolaycad.ico --add-data "kolaycad.ico;."
+          --collect-data ezdxf --collect-submodules ezdxf.addons.drawing
+          --exclude-module matplotlib --exclude-module tkinter
+          kolaycad.py
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\KolayCAD.exe -PassThru
+          Start-Sleep 15
+          if ($p.HasExited) { throw "EXE erken kapandi (kod $($p.ExitCode))" }
+          Stop-Process $p
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KolayCAD-windows
+          path: dist/KolayCAD.exe
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/KolayCAD.exe
