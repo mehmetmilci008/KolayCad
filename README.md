@@ -1,4 +1,4 @@
-# KolayCAD 1.0
+# KolayCAD 1.1
 
 AutoCAD tarzında, kurulum gerektirmeyen (portable) bir DWG/DXF düzenleyici.
 
@@ -48,13 +48,25 @@ DWG kapalı bir formattır. KolayCAD, DWG dosyalarını ücretsiz **ODA File Con
 | Yarıçap ölçüsü | DRA | | Mesafe ölç | DI |
 | Çap ölçüsü | DDI | | Tümünü göster | Z |
 | Açı ölçüsü | DAN | | Geri al / Yinele | Ctrl+Z / Ctrl+Y |
-| Ölçü ayarları | D | | | |
+| Ölçü ayarları | D | | Buda | TR |
+| **Akıllı (sürücü) ölçü** | **SD** | | | |
 
 - **Nokta girişi:** `100,50` mutlak koordinat, `@20,0` göreli koordinat, `@50<45` kutupsal koordinat. Sadece bir sayı yazarsanız, imlecin gösterdiği yönde o mesafe kadar ilerler.
 - **Fare:** Tekerlek ile yakınlaştırılır, orta tuşla sürüklenerek kaydırılır, orta tuşa çift tıklanınca tüm çizim gösterilir. Sağ tık Enter işlevi görür.
 - **Seçim:** Nesneye tıklayın. Soldan sağa çizilen pencere yalnızca tamamen içinde kalan nesneleri, sağdan sola çizilen pencere değdiği tüm nesneleri seçer. Shift+tık ile nesneyi seçimden çıkarırsınız.
 - **F3** nesne yakalamayı, **F8** ortho modunu açıp kapatır. YAKALAMA düğmesinin yanındaki ok ile yakalama türlerini seçebilirsiniz.
 - Bir metne veya ölçüye çift tıklayarak yazısını düzenleyebilirsiniz. Ölçü yazısında `<>` ölçülen değeri gösterir, örneğin `%%c<> H7`.
+- **Buda (TR):** Silinecek parçanın üzerine gelin. Silinecek kısım kırmızı kesikli çizgiyle gösterilir, tıklayınca budanır. Görünen tüm nesneler kesici kenar olarak kullanılır. Boş bir yere tıklayıp ikinci noktayı verirseniz bir çit çizilir ve çitin kestiği tüm parçalar budanır. `G` son budamayı geri alır, Enter komutu bitirir. Çizgi, yay, daire ve çoklu çizgiler (yaylı olanlar dahil) budanabilir. Hiçbir şeyle kesişmeyen bir nesne tamamen silinir.
+- **Akıllı ölçü (SD), SolidWorks'teki gibi:**
+  1. Sabit kalacak referans noktasını seçin.
+  2. Taşınacak nesnenin üzerindeki noktayı seçin (uç, merkez, orta nokta vb.).
+  3. Ölçü çizgisinin konumunu gösterin. Yatay ya da dikey olduğu konuma göre belirlenir, `H` hizalı ölçüye geçer.
+  4. Açılan pencereye yeni değeri yazın.
+  - İki nokta **farklı nesnelerdeyse** (örneğin parça köşesi ile delik merkezi), ikinci nesne ve ona uç uca bağlı kontur bu değere taşınır.
+  - İki nokta **aynı kontur üzerindeyse** (örneğin dikdörtgenin genişliği), kontur uzatılır ya da kısaltılır. İki nokta arasındaki orta çizginin ikinci nokta tarafında kalan köşeler kaydırılır ve köşe yayları korunur.
+  - Komuttan önce nesne seçerseniz seçili nesnelerin hepsi birlikte taşınır.
+  - Pencerede İptal'e basarsanız geometri değişmez, sadece ölçü konur.
+  - **Ölçüye çift tıklayıp** değerini değiştirerek geometriyi yeniden sürebilirsiniz. Yarıçap ve çap ölçülerinde daire ya da yay büyür veya küçülür. Taşınan noktalara bağlı diğer doğrusal ölçüler de otomatik güncellenir.
 - Sağdaki panellerden katman ve renk değiştirebilir, katmanları açıp kapatabilirsiniz.
 
 Ayarlar exe'nin yanındaki `KolayCAD.ini` dosyasında tutulur, böylece ayarlarınız da programla birlikte taşınır.

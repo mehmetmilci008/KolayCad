@@ -22,13 +22,13 @@ from ezdxf.addons import odafc  # noqa: E402
 from ezdxf.addons.drawing import Frontend, RenderContext  # noqa: E402
 from ezdxf.addons.drawing.config import Configuration  # noqa: E402
 from ezdxf.addons.drawing.pyqt import PyQtBackend  # noqa: E402
-from ezdxf.math import Matrix44, Vec2, bulge_to_arc  # noqa: E402
+from ezdxf.math import Matrix44, Vec2, Vec3, bulge_to_arc  # noqa: E402
 from PySide6 import QtCore as qc  # noqa: E402
 from PySide6 import QtGui as qg  # noqa: E402
 from PySide6 import QtWidgets as qw  # noqa: E402
 
 APP_NAME = "KolayCAD"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 TOP_KEY = qc.Qt.UserRole + 10
 HL_COLOR = qg.QColor("#3d9bff")
 
@@ -105,6 +105,41 @@ class ODA:
 
 
 # ------------------------------------------------------------------ geometry
+def is_flipped(e) -> bool:
+    """Ekstrüzyon -Z mi? (AYNA komutu yay/daire/çoklu çizgiyi böyle üretir.)"""
+    try:
+        return float(e.dxf.get("extrusion", (0, 0, 1))[2]) < 0
+    except Exception:
+        return False
+
+
+def ocs_xy(e, x, y) -> Vec2:
+    """Düzlemsel OCS (±Z) koordinatını WCS 2B'ye çevirir."""
+    return Vec2(-x, y) if is_flipped(e) else Vec2(x, y)
+
+
+def arc_wcs(e):
+    """CIRCLE/ARC → (merkez, r, sa, ea) WCS'de, saat yönü tersine. Daire için sa=ea=None."""
+    c = Vec2(e.dxf.center)
+    flip = is_flipped(e)
+    if flip:
+        c = Vec2(-c.x, c.y)
+    if e.dxftype() == "CIRCLE":
+        return c, e.dxf.radius, None, None
+    sa, ea = e.dxf.start_angle, e.dxf.end_angle
+    if flip:
+        sa, ea = 180.0 - ea, 180.0 - sa
+    return c, e.dxf.radius, sa % 360, ea % 360
+
+
+def lw_wcs(e):
+    """LWPOLYLINE köşeleri WCS'de: [(x, y, bulge), ...]."""
+    pts = list(e.get_points("xyb"))
+    if is_flipped(e):
+        return [(-x, y, -b) for x, y, b in pts]
+    return [(x, y, b) for x, y, b in pts]
+
+
 def entity_prims(e, depth=0):
     """Snap / kesişim için basit geometri: ('L',a,b) ('C',c,r,sa,ea|None) ('P',p)."""
     out = []
@@ -112,12 +147,10 @@ def entity_prims(e, depth=0):
     try:
         if t == "LINE":
             out.append(("L", Vec2(e.dxf.start), Vec2(e.dxf.end)))
-        elif t == "CIRCLE":
-            out.append(("C", Vec2(e.dxf.center), e.dxf.radius, None, None))
-        elif t == "ARC":
-            out.append(("C", Vec2(e.dxf.center), e.dxf.radius, e.dxf.start_angle, e.dxf.end_angle))
+        elif t in ("CIRCLE", "ARC"):
+            out.append(("C", *arc_wcs(e)))
         elif t == "LWPOLYLINE":
-            pts = list(e.get_points("xyb"))
+            pts = lw_wcs(e)
             n = len(pts)
             segs = n if e.closed else n - 1
             for i in range(segs):
@@ -293,6 +326,268 @@ def circle_3p(p1, p2, p3):
     return c, c.distance(p1)
 
 
+class PointSet:
+    """Toleranslı nokta kümesi (ızgara karması)."""
+
+    def __init__(self, tol=1e-5):
+        self.g = tol
+        self.d = defaultdict(list)
+
+    def _k(self, v):
+        return math.floor(v.x / self.g), math.floor(v.y / self.g)
+
+    def add(self, v, data=None):
+        self.d[self._k(v)].append((Vec2(v), data))
+
+    def find_all(self, v):
+        v = Vec2(v)
+        kx, ky = self._k(v)
+        res = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for q, data in self.d.get((kx + dx, ky + dy), ()):
+                    if q.distance(v) <= self.g:
+                        res.append(data)
+        return res
+
+    def __contains__(self, v):
+        return bool(self.find_all(v))
+
+
+def entity_ends(e):
+    """Bağlantı (kontur) tespiti için uç noktalar."""
+    t = e.dxftype()
+    try:
+        if t == "LINE":
+            return [Vec2(e.dxf.start), Vec2(e.dxf.end)]
+        if t == "ARC":
+            c, r, sa, ea = arc_wcs(e)
+            return [c + Vec2.from_deg_angle(sa, r), c + Vec2.from_deg_angle(ea, r)]
+        if t == "LWPOLYLINE":
+            return [Vec2(x, y) for x, y, _ in lw_wcs(e)]
+    except Exception:
+        pass
+    return []
+
+
+def snap_points(ents) -> PointSet:
+    ps = PointSet()
+    for e in ents:
+        for pr in entity_prims(e):
+            for _, q in prim_snaps(pr):
+                ps.add(q)
+    return ps
+
+
+# ------------------------------------------------------------------ trim geometry
+TRIMMABLE = ("LINE", "ARC", "CIRCLE", "LWPOLYLINE")
+
+
+class Curve:
+    """LINE / ARC / CIRCLE / LWPOLYLINE için WCS'de parametrik eğri.
+    Parametre s ∈ [0, n]: tam kısım segment numarası, kesirli kısım segment içi konum.
+    Segmentler: ('L', a, b)  veya  ('A', merkez, r, başlangıç_açısı, süpürme_açısı(± derece))."""
+
+    EPS = 1e-7
+
+    def __init__(self, segs, closed, kind):
+        self.segs = segs
+        self.closed = closed
+        self.kind = kind
+        self.n = len(segs)
+
+    @staticmethod
+    def of(e) -> "Curve | None":
+        t = e.dxftype()
+        try:
+            if t == "LINE":
+                a, b = Vec2(e.dxf.start), Vec2(e.dxf.end)
+                if a.distance(b) < 1e-12:
+                    return None
+                return Curve([("L", a, b)], False, t)
+            if t in ("ARC", "CIRCLE"):
+                c, r, sa, ea = arc_wcs(e)
+                if r <= 1e-12:
+                    return None
+                if t == "CIRCLE":
+                    return Curve([("A", c, r, 0.0, 360.0)], True, t)
+                span = (ea - sa) % 360 or 360.0
+                return Curve([("A", c, r, sa, span)], False, t)
+            if t == "LWPOLYLINE":
+                pts = lw_wcs(e)
+                n = len(pts)
+                if n < 2:
+                    return None
+                segs = []
+                cnt = n if e.closed else n - 1
+                for i in range(cnt):
+                    x1, y1, bl = pts[i]
+                    x2, y2, _ = pts[(i + 1) % n]
+                    a, b = Vec2(x1, y1), Vec2(x2, y2)
+                    if a.distance(b) < 1e-12:
+                        continue
+                    if abs(bl) > 1e-9:
+                        c, _, _, r = bulge_to_arc(a, b, bl)
+                        c = Vec2(c)
+                        segs.append(("A", c, r, (a - c).angle_deg, math.degrees(4 * math.atan(bl))))
+                    else:
+                        segs.append(("L", a, b))
+                if not segs:
+                    return None
+                return Curve(segs, bool(e.closed), t)
+        except Exception:
+            traceback.print_exc()
+        return None
+
+    # ---- segment helpers
+    @staticmethod
+    def seg_point(seg, u) -> Vec2:
+        if seg[0] == "L":
+            return seg[1].lerp(seg[2], u)
+        _, c, r, a0, th = seg
+        return c + Vec2.from_deg_angle(a0 + th * u, r)
+
+    @staticmethod
+    def seg_prim(seg):
+        if seg[0] == "L":
+            return seg
+        _, c, r, a0, th = seg
+        if abs(th) >= 360 - 1e-9:
+            return ("C", c, r, None, None)
+        return ("C", c, r, a0, a0 + th) if th > 0 else ("C", c, r, a0 + th, a0)
+
+    @staticmethod
+    def seg_u(seg, q) -> float:
+        if seg[0] == "L":
+            a, b = seg[1], seg[2]
+            d = b - a
+            return (q - a).dot(d) / d.dot(d)
+        _, c, r, a0, th = seg
+        ang = (q - c).angle_deg
+        dd = ((ang - a0) % 360) if th > 0 else ((a0 - ang) % 360)
+        if dd > 360 - 1e-7 and abs(th) < 360 - 1e-9:
+            dd -= 360
+        return dd / abs(th)
+
+    def seg_nearest(self, seg, p):
+        """(mesafe, u) - segment üzerindeki en yakın nokta."""
+        if seg[0] == "L":
+            a, b = seg[1], seg[2]
+            u = max(0.0, min(1.0, self.seg_u(seg, p)))
+            return a.lerp(b, u).distance(p), u
+        _, c, r, a0, th = seg
+        if (p - c).magnitude > 1e-12:
+            u = self.seg_u(seg, p)
+            if -1e-9 <= u <= 1 + 1e-9:
+                return abs((p - c).magnitude - r), max(0.0, min(1.0, u))
+        d0 = self.seg_point(seg, 0).distance(p)
+        d1 = self.seg_point(seg, 1).distance(p)
+        return (d0, 0.0) if d0 <= d1 else (d1, 1.0)
+
+    # ---- curve helpers
+    def point(self, s) -> Vec2:
+        if self.closed:
+            s %= self.n
+        i = min(max(int(math.floor(s)), 0), self.n - 1)
+        return self.seg_point(self.segs[i], s - i)
+
+    def nearest_param(self, p) -> float:
+        best = None
+        for i, seg in enumerate(self.segs):
+            d, u = self.seg_nearest(seg, p)
+            if best is None or d < best[0]:
+                best = (d, i + u)
+        return best[1]
+
+    def cuts(self, cutters) -> list[float]:
+        """Kesici geometrilerle (ve kendi ardışık olmayan segmentleriyle) kesişim parametreleri."""
+        res = []
+        prims = [self.seg_prim(s) for s in self.segs]
+        n = self.n
+        for i, seg in enumerate(self.segs):
+            others = list(cutters)
+            if n > 2:
+                for j in range(n):
+                    adj = {(i - 1) % n, i, (i + 1) % n} if self.closed else {i - 1, i, i + 1}
+                    if j not in adj:
+                        others.append(prims[j])
+            for q in others:
+                if q[0] == "P":
+                    continue
+                for pt in prim_intersections(prims[i], q):
+                    u = self.seg_u(seg, pt)
+                    if -1e-9 <= u <= 1 + 1e-9:
+                        res.append(i + max(0.0, min(1.0, u)))
+        if self.closed:
+            res = [c % n for c in res]
+        res.sort()
+        out = []
+        for c in res:
+            if not out or c - out[-1] > self.EPS:
+                out.append(c)
+        if self.closed and len(out) > 1 and (out[0] + n) - out[-1] <= self.EPS:
+            out.pop()
+        return out
+
+    def plan(self, p, cuts):
+        """Tıklanan noktaya göre silinecek ve kalacak parametre aralıkları.
+        Dönüş: {'remove': (s0, s1), 'keep': [(a, b), ...]}  veya  None (kapalıda <2 kesişim)."""
+        sp = self.nearest_param(p)
+        n = self.n
+        e = self.EPS
+        if not self.closed:
+            cs = [c for c in cuts if e < c < n - e]
+            lo = max((c for c in cs if c < sp), default=None)
+            hi = min((c for c in cs if c > sp), default=None)
+            keep = []
+            if lo is not None:
+                keep.append((0.0, lo))
+            if hi is not None:
+                keep.append((hi, float(n)))
+            return {"remove": (lo if lo is not None else 0.0, hi if hi is not None else float(n)), "keep": keep}
+        if not cuts:
+            return {"remove": (0.0, float(n)), "keep": []}
+        if len(cuts) < 2:
+            return None
+        lo = max((c for c in cuts if c < sp), default=cuts[-1] - n)
+        hi = min((c for c in cuts if c > sp), default=cuts[0] + n)
+        return {"remove": (lo, hi), "keep": [(hi, lo + n)]}
+
+    def sample(self, s0, s1) -> list[Vec2]:
+        """[s0, s1] aralığını önizleme için noktalara böler."""
+        pts = [self.point(s0)]
+        s = s0
+        while s < s1 - 1e-12:
+            i = int(math.floor(s + 1e-12))
+            e_ = min(i + 1, s1)
+            seg = self.segs[i % self.n]
+            if seg[0] == "A":
+                k = max(2, int(abs(seg[4]) * (e_ - s) / 6))
+                for j in range(1, k):
+                    pts.append(self.seg_point(seg, (s - i) + (e_ - s) * j / k))
+            pts.append(self.seg_point(seg, e_ - i))
+            s = e_
+        return pts
+
+    def extract(self, s0, s1) -> list[tuple]:
+        """[s0, s1] aralığını LWPOLYLINE köşelerine çevirir: [(x, y, bulge), ...]."""
+        out = []
+        s = s0
+        while s < s1 - 1e-12:
+            i = int(math.floor(s + 1e-12))
+            e_ = min(i + 1, s1)
+            seg = self.segs[i % self.n]
+            u0, u1 = s - i, e_ - i
+            if u1 - u0 > 1e-12:
+                pt = self.seg_point(seg, u0)
+                b = 0.0 if seg[0] == "L" else math.tan(math.radians(seg[4] * (u1 - u0)) / 4)
+                out.append((pt.x, pt.y, b))
+            s = e_
+        end = self.point(s1)
+        out.append((end.x, end.y, 0.0))
+        return out
+
+
 # ------------------------------------------------------------------ backend
 class TrackingBackend(PyQtBackend):
     """Her çizilen Qt öğesini üst seviye DXF varlığının handle'ı ile eşler."""
@@ -421,6 +716,16 @@ def make_icon(kind: str) -> qg.QIcon:
     elif k == "dimset":
         p.setPen(qg.QPen(dm, 3)); arrowline(32, 16, 10, 16); arrowline(32, 16, 54, 16)
         p.setPen(qg.QPen(fg, 3)); p.drawEllipse(22, 30, 22, 22); p.drawLine(33, 26, 33, 56); p.drawLine(18, 41, 48, 41)
+    elif k == "trim":
+        p.drawLine(10, 54, 54, 10)
+        p.setPen(qg.QPen(fg, 4)); p.drawLine(8, 22, 30, 22)
+        p.setPen(qg.QPen(red, 4, qc.Qt.DashLine)); p.drawLine(34, 22, 58, 22)
+        p.setPen(qg.QPen(red, 3)); p.drawLine(44, 34, 56, 46); p.drawLine(56, 34, 44, 46)
+    elif k == "smartdim":
+        p.setPen(qg.QPen(fg, 3)); p.drawLine(8, 58, 8, 22); p.drawRect(36, 36, 20, 20)
+        p.setPen(qg.QPen(dm, 3)); arrowline(24, 28, 9, 28); arrowline(24, 28, 35, 28)
+        p.setPen(qg.QPen(ac, 4)); arrowline(40, 14, 58, 14)
+        f = qg.QFont("Arial", 12, qg.QFont.Bold); p.setFont(f); p.setPen(dm); p.drawText(qc.QRect(10, 0, 34, 22), qc.Qt.AlignCenter, "25")
     elif k == "select":
         p.setBrush(fg); p.drawPolygon(qg.QPolygonF([qc.QPointF(16, 6), qc.QPointF(16, 50), qc.QPointF(27, 40), qc.QPointF(36, 58), qc.QPointF(43, 54), qc.QPointF(34, 37), qc.QPointF(48, 36)]))
     p.end()
@@ -609,6 +914,7 @@ class Cmd:
     name = ""
     needs_selection = False
     numeric = False  # yazılan tek sayı komuta mı gider (yarıçap, açı...)
+    keep_on_undo = False  # Ctrl+Z komutu iptal etmesin (BUDA gibi)
 
     def __init__(self, app: "MainWindow"):
         self.app = app
@@ -639,6 +945,10 @@ class Cmd:
         return False
 
     def pick(self, handle, p):
+        pass
+
+    def pick_empty(self, p: Vec2):
+        """Seçim modunda boş yere tıklanınca."""
         pass
 
     def preview(self, painter: qg.QPainter, cv: CADCanvas, cur: Vec2):
@@ -911,6 +1221,43 @@ class TextDialog(qw.QDialog):
 
     def rotation(self):
         return self.r.value()
+
+
+class DimEditDialog(qw.QDialog):
+    """Ölçüye çift tık: değer (sürücü) + yazı."""
+
+    def __init__(self, parent, value, text, dec, drive):
+        super().__init__(parent)
+        self.setWindowTitle("Ölçüyü Değiştir")
+        lay = qw.QFormLayout(self)
+        self.val = qw.QDoubleSpinBox(decimals=dec, minimum=0.0, maximum=1e9, value=value)
+        self.val.setMinimumWidth(160)
+        lay.addRow("Ölçü değeri:", self.val)
+        self.chk = qw.QCheckBox("Geometriyi bu değere taşı / uzat (sürücü ölçü)")
+        self.chk.setChecked(drive)
+        self.chk.toggled.connect(self.val.setEnabled)
+        self.val.setEnabled(drive)
+        lay.addRow(self.chk)
+        self.txt = qw.QLineEdit(text)
+        lay.addRow("Yazı:", self.txt)
+        hint = qw.QLabel("<> = ölçülen değer  (örn: %%c<>  veya  <> H7)")
+        hint.setStyleSheet("color:#aaa")
+        lay.addRow(hint)
+        bb = qw.QDialogButtonBox(qw.QDialogButtonBox.Ok | qw.QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addRow(bb)
+        self.val.setFocus()
+        self.val.selectAll()
+
+    def value(self):
+        return self.val.value()
+
+    def drive(self):
+        return self.chk.isChecked()
+
+    def text(self):
+        return self.txt.text().strip()
 
 
 class DimLinCmd(Cmd):
@@ -1430,7 +1777,160 @@ class DistCmd(Cmd):
             self.label(painter, cv, cur, fmt(self.pts[0].distance(cur), 3))
 
 
+class TrimCmd(Cmd):
+    """AutoCAD hızlı mod BUDA: tüm görünen nesneler kesici kenardır.
+    Parçaya tıkla → iki kesişim arasındaki parça silinir. Boş yere tıkla → çit çiz."""
+    name = "BUDA"
+    keep_on_undo = True
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.fence = None
+        self._cache = None
+
+    def prompt(self):
+        if self.fence is None:
+            return "Budanacak parçaya tıklayın veya çit için boş yere tıklayın [Geri al(G)] (bitirmek için Enter):"
+        return "Çitin ikinci noktası:"
+
+    def pick_mode(self):
+        return self.fence is None
+
+    def base(self):
+        return self.fence
+
+    def pick(self, handle, p):
+        self.app.trim_at(handle, p)
+        self._cache = None
+
+    def pick_empty(self, p):
+        self.fence = p
+
+    def point(self, p):
+        if self.fence is not None:
+            if self.fence.distance(p) > 1e-12:
+                self.app.trim_fence(self.fence, p)
+            self.fence = None
+            self._cache = None
+
+    def option(self, s):
+        if s in ("G", "U"):
+            self.app.undo()
+            self._cache = None
+            return True
+        return False
+
+    def enter(self):
+        self.app.end_command()
+
+    def preview(self, painter, cv, cur):
+        red = qg.QColor("#ff5c5c")
+        if self.fence is not None:
+            self.line(painter, cv, self.fence, cur, red, dash=True)
+            return
+        if not cv.mouse_in:
+            return
+        h = self.app.pick_at(cv.mouse)
+        if not h:
+            return
+        key = (h, len(self.app.undo_stack), len(self.app.redo_stack))
+        if self._cache is None or self._cache[0] != key:
+            self._cache = (key, self.app.trim_prepare(h))
+        prep = self._cache[1]
+        if prep is None:
+            return
+        _, crv, cuts = prep
+        pl = crv.plan(cur, cuts)
+        if pl is None:
+            return
+        pts = crv.sample(*pl["remove"])
+        pen = qg.QPen(red, 2.5, qc.Qt.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(qc.Qt.NoBrush)
+        painter.drawPolyline(qg.QPolygonF([cv.to_view(q) for q in pts]))
+
+
+class SmartDimCmd(DimLinCmd):
+    """SolidWorks 'Akıllı Ölçü' benzeri sürücü ölçü:
+    1) sabit referans noktası  2) taşınacak nesnedeki nokta  3) ölçü konumu  4) değer
+    Farklı nesnelerse 2. nesne (ve bağlı olduğu kontur) taşınır; aynı konturdaysa kontur uzatılır."""
+    name = "AKILLI ÖLÇÜ"
+
+    def prompt(self):
+        return ["Sabit kalacak referans noktası:",
+                "Taşınacak / uzatılacak nesne üzerindeki nokta:",
+                f"Ölçü çizgisi konumu [{'Doğrusal(D)' if self.aligned else 'Hizalı(H)'}]:"][len(self.pts)]
+
+    def option(self, s):
+        if s in ("H", "A"):
+            self.aligned = True
+            return True
+        if s in ("D", "L"):
+            self.aligned = False
+            return True
+        return False
+
+    def measure(self, loc):
+        """(birim yön p1→p2, mevcut değer, geom) döndürür."""
+        p1, p2 = self.pts
+        g = self.geom(loc)
+        if g is None:
+            return None
+        if g[0] == "al":
+            d = p2 - p1
+            return d.normalize(), d.magnitude, g
+        ax = Vec2(1, 0) if g[1] == 0 else Vec2(0, 1)
+        diff = (p2 - p1).dot(ax)
+        return ax * (1 if diff >= 0 else -1), abs(diff), g
+
+    def point(self, p):
+        self.pts.append(p)
+        if len(self.pts) < 3:
+            return
+        loc = self.pts.pop()
+        p1, p2 = self.pts
+        if p1.distance(p2) < 1e-12:
+            self.app.msg("İki nokta aynı.")
+            self.app.end_command()
+            return
+        m = self.measure(loc)
+        if m is None:
+            self.app.end_command()
+            return
+        u, cur, g = m
+        dec = max(self.app.dim_dec(), 3)
+        val, ok = qw.QInputDialog.getDouble(self.app, "Ölçüyü Değiştir", "Yeni ölçü değeri:", round(cur, dec), 0.0, 1e9, dec)
+        self.app.group = []
+        new_p2 = p2
+        if ok and abs(val - cur) > 1e-9:
+            r = self.app.drive_distance(p1, p2, u, cur, val)
+            if r is None:
+                self.app.close_group()
+                self.app.end_command()
+                return
+            new_p2 = r
+        kw = self.app.dim_kwargs()
+        if g[0] == "al":
+            d = self.app.msp.add_aligned_dim(p1=p1, p2=new_p2, distance=g[1], **kw)
+        else:
+            d = self.app.msp.add_linear_dim(base=loc, p1=p1, p2=new_p2, angle=g[1], **kw)
+        d.render()
+        self.app.tag_driving(d.dimension)
+        self.app.add_entity(d.dimension)
+        self.app.close_group()
+        self.app.end_command()
+
+    def preview(self, painter, cv, cur):
+        super().preview(painter, cv, cur)
+        if len(self.pts) == 1:
+            painter.setPen(qg.QPen(qg.QColor("#00ff66"), 2))
+            painter.setBrush(qc.Qt.NoBrush)
+            painter.drawEllipse(cv.to_view(self.pts[0]), 5, 5)
+
+
 COMMANDS = {
+    "TR": TrimCmd, "TRIM": TrimCmd, "BUDA": TrimCmd,
+    "SD": SmartDimCmd, "SMARTDIM": SmartDimCmd, "AÖ": SmartDimCmd, "DRIVE": SmartDimCmd,
     "L": LineCmd, "LINE": LineCmd, "ÇİZGİ": LineCmd, "CIZGI": LineCmd,
     "PL": PolyCmd, "PLINE": PolyCmd,
     "REC": RectCmd, "RECTANG": RectCmd,
@@ -1604,6 +2104,9 @@ class MainWindow(qw.QMainWindow):
             "mirror": ("Ayna", "mirror", "MI", "Ayna"), "offset": ("Ötele", "offset", "O", "Ötele (offset)"),
             "erase": ("Sil", "erase", "E", "Sil (Delete)"), "explode": ("Patlat", "explode", "X", "Patlat"),
             "dist": ("Mesafe", "dist", "DI", "Mesafe ölç"),
+            "trim": ("Buda", "trim", "TR", "Buda (trim) - parçaya tıkla, boşa tıklayıp çit çiz"),
+            "smartdim": ("Akıllı Ölçü", "smartdim", "SD",
+                         "Sürücü ölçü (SolidWorks gibi): referans nokta, taşınacak nokta, konum, değer"),
         }.items():
             A[k] = self._cmd_act(t, ic, key, tip)
         self.A = A
@@ -1627,10 +2130,10 @@ class MainWindow(qw.QMainWindow):
         for k in ("line", "pline", "rect", "circle", "arc", "text"):
             m.addAction(A[k])
         m = mb.addMenu("Değiş&tir")
-        for k in ("move", "copy", "rotate", "scale", "mirror", "offset", "erase", "explode"):
+        for k in ("move", "copy", "rotate", "scale", "mirror", "offset", "trim", "erase", "explode"):
             m.addAction(A[k])
         m = mb.addMenu("Ö&lçü")
-        for k in ("dimlin", "dimali", "dimrad", "dimdia", "dimang"):
+        for k in ("smartdim", "dimlin", "dimali", "dimrad", "dimdia", "dimang"):
             m.addAction(A[k])
         m.addSeparator()
         m.addAction(A["dimset"])
@@ -1656,10 +2159,10 @@ class MainWindow(qw.QMainWindow):
         tabs.setDocumentMode(True)
         groups = [
             ("Giriş", [("Çizim", ["line", "pline", "rect", "circle", "arc", "text"]),
-                       ("Değiştir", ["move", "copy", "rotate", "mirror", "offset", "erase"]),
-                       ("Ölçü", ["dimlin", "dimali", "dimrad", "dimdia"])]),
-            ("Değiştir", [("Değiştir", ["move", "copy", "rotate", "scale", "mirror", "offset", "erase", "explode"])]),
-            ("Ölçü", [("Ölçü", ["dimlin", "dimali", "dimrad", "dimdia", "dimang"]), ("Ayarlar", ["dimset", "dist"])]),
+                       ("Değiştir", ["move", "copy", "rotate", "mirror", "offset", "trim", "erase"]),
+                       ("Ölçü", ["smartdim", "dimlin", "dimali", "dimrad", "dimdia"])]),
+            ("Değiştir", [("Değiştir", ["move", "copy", "rotate", "scale", "mirror", "offset", "trim", "erase", "explode"])]),
+            ("Ölçü", [("Ölçü", ["smartdim", "dimlin", "dimali", "dimrad", "dimdia", "dimang"]), ("Ayarlar", ["dimset", "dist"])]),
             ("Görünüm", [("Görünüm", ["zoomext"])]),
         ]
         for tname, gl in groups:
@@ -2145,6 +2648,8 @@ class MainWindow(qw.QMainWindow):
             for k, v in vals.items():
                 if k == "_mtext":
                     e.text = v
+                elif k == "_lwpoints":
+                    e.set_points(v, format="xyseb")
                 elif v is None:
                     e.dxf.discard(k)
                 else:
@@ -2158,7 +2663,7 @@ class MainWindow(qw.QMainWindow):
 
     def undo(self):
         if self.cmd or self.selecting_for:
-            if isinstance(self.cmd, LineCmd) and self.cmd.pts:
+            if (isinstance(self.cmd, LineCmd) and self.cmd.pts) or (self.cmd is not None and self.cmd.keep_on_undo):
                 pass
             else:
                 self.cancel()
@@ -2279,6 +2784,453 @@ class MainWindow(qw.QMainWindow):
         self.set_modified()
         self.canvas.invalidate()
 
+    # ---------------------------------------------------------- trim
+    def cutter_prims(self, h):
+        """h nesnesinin sınır kutusuyla çakışan görünür nesnelerin kesici geometrisi."""
+        rect = qc.QRectF()
+        for it in self.index.get(h, []):
+            br = it.sceneBoundingRect()
+            rect = br if rect.isNull() else rect.united(br)
+        if rect.isNull():
+            return []
+        m = max(rect.width(), rect.height()) * 1e-6 + 1e-9
+        rect = rect.adjusted(-m, -m, m, m)
+        seen, prims = set(), []
+        for it in self.canvas.scene.items(rect, qc.Qt.IntersectsItemBoundingRect):
+            hh = it.data(TOP_KEY)
+            if not hh or hh == h or hh in seen:
+                continue
+            seen.add(hh)
+            prims += [p for p in self.prims_of(hh) if p[0] != "P"]
+        return prims
+
+    def trim_prepare(self, h):
+        e = self.doc.entitydb.get(h)
+        if e is None or e.dxftype() not in TRIMMABLE:
+            return None
+        crv = Curve.of(e)
+        if crv is None:
+            return None
+        return e, crv, crv.cuts(self.cutter_prims(h))
+
+    def _trim_pieces(self, e, crv: Curve, keep):
+        t = e.dxftype()
+        flip = is_flipped(e)
+        out = []
+        for a, b in keep:
+            if b - a < 1e-9:
+                continue
+            if t == "LINE":
+                c = e.copy()
+                pa, pb = crv.point(a), crv.point(b)
+                z0, z1 = e.dxf.start.z, e.dxf.end.z
+                c.dxf.start = Vec3(pa.x, pa.y, z0 + (z1 - z0) * a)
+                c.dxf.end = Vec3(pb.x, pb.y, z0 + (z1 - z0) * b)
+            elif t in ("ARC", "CIRCLE"):
+                _, cc, r, a0, th = crv.segs[0]
+                sa, ea = (a0 + th * a) % 360, (a0 + th * b) % 360
+                z = 0.0 if flip else e.dxf.center.z
+                if t == "ARC":
+                    c = e.copy()
+                    c.dxf.center = Vec3(cc.x, cc.y, z)
+                    c.dxf.start_angle, c.dxf.end_angle = sa, ea
+                    c.dxf.extrusion = (0, 0, 1)
+                else:
+                    c = self.msp.add_arc((cc.x, cc.y, z), r, sa, ea, dxfattribs=e.graphic_properties())
+                    out.append(c)
+                    continue
+            else:  # LWPOLYLINE
+                pts = crv.extract(a, b)
+                if len(pts) < 2:
+                    continue
+                c = e.copy()
+                c.set_points(pts, format="xyb")
+                c.closed = False
+                if flip:
+                    c.dxf.extrusion = (0, 0, 1)
+                    c.dxf.elevation = -e.dxf.get("elevation", 0.0)
+            self.msp.add_entity(c)
+            out.append(c)
+        return out
+
+    def trim_at(self, h, p, quiet=False) -> bool:
+        prep = self.trim_prepare(h)
+        if prep is None:
+            if not quiet:
+                self.msg("Bu nesne budanamaz (çizgi, yay, daire veya çoklu çizgi seçin).")
+            return False
+        e, crv, cuts = prep
+        pl = crv.plan(p, cuts)
+        if pl is None:
+            if not quiet:
+                self.msg("Kapalı nesne en az iki kesişim noktasıyla budanabilir.")
+            return False
+        new = self._trim_pieces(e, crv, pl["keep"])
+        own = self.group is None
+        self.delete_entities([e], group=True)
+        for c in new:
+            self.add_entity(c)
+        if own:
+            self.close_group()
+            self.after_change()
+            if not pl["keep"]:
+                self.msg("Kesişim yok: nesne silindi.")
+        return True
+
+    def trim_fence(self, a: Vec2, b: Vec2):
+        fence = ("L", a, b)
+        rect = qc.QRectF(qc.QPointF(min(a.x, b.x), min(a.y, b.y)), qc.QPointF(max(a.x, b.x), max(a.y, b.y)))
+        m = max(rect.width(), rect.height()) * 1e-6 + 1e-9
+        rect = rect.adjusted(-m, -m, m, m)
+        tried = set()
+        n = 0
+        self.group = []
+        for _ in range(2000):
+            done = False
+            hs = []
+            for it in self.canvas.scene.items(rect, qc.Qt.IntersectsItemBoundingRect):
+                h = it.data(TOP_KEY)
+                if h and h not in hs:
+                    hs.append(h)
+            for h in hs:
+                e = self.doc.entitydb.get(h)
+                if e is None or e.dxftype() not in TRIMMABLE:
+                    continue
+                crv = Curve.of(e)
+                if crv is None:
+                    continue
+                for seg in crv.segs:
+                    for q in prim_intersections(crv.seg_prim(seg), fence):
+                        key = (h, round(q.x, 6), round(q.y, 6))
+                        if key in tried:
+                            continue
+                        tried.add(key)
+                        if self.trim_at(h, q, quiet=True):
+                            n += 1
+                            done = True
+                            break
+                    if done:
+                        break
+                if done:
+                    break
+            if not done:
+                break
+        self.close_group()
+        self.after_change()
+        self.msg(f"{n} parça budandı.")
+
+    # ---------------------------------------------------------- driving dimensions
+    def entity_at_point(self, p: Vec2, exclude=()):
+        """p noktasının üzerinde olduğu (veya uç/merkez noktası olduğu) nesne."""
+        cv = self.canvas
+        tol = max(3 / cv.s, 1e-6)
+        rect = qc.QRectF(p.x - tol, p.y - tol, 2 * tol, 2 * tol)
+        best = None
+        seen = set()
+        for it in cv.scene.items(rect, qc.Qt.IntersectsItemBoundingRect):
+            h = it.data(TOP_KEY)
+            if not h or h in seen or h in exclude:
+                continue
+            seen.add(h)
+            e = self.doc.entitydb.get(h)
+            if e is None or e.dxftype() in ("DIMENSION", "HATCH", "LEADER", "MLEADER"):
+                continue
+            for pr in self.prims_of(h):
+                cands = [(q, 0) for _, q in prim_snaps(pr)]
+                nq = nearest_on_prim(pr, p)
+                if nq is not None:
+                    cands.append((nq, 1))
+                for q, kind in cands:
+                    d = q.distance(p)
+                    if d <= tol and (best is None or (d, kind) < best[0]):
+                        best = ((d, kind), h)
+        return best[1] if best else None
+
+    def connected_group(self, h) -> set:
+        """Uç noktalarından birbirine bağlı nesneler (kontur)."""
+        ps = PointSet()
+        for e in self.msp:
+            hh = e.dxf.handle
+            if hh in self.index:
+                for q in entity_ends(e):
+                    ps.add(q, hh)
+        grp, stack = {h}, [h]
+        while stack:
+            e = self.doc.entitydb.get(stack.pop())
+            if e is None:
+                continue
+            for q in entity_ends(e):
+                for hh in ps.find_all(q):
+                    if hh not in grp:
+                        grp.add(hh)
+                        stack.append(hh)
+        return grp
+
+    def point_on(self, p: Vec2, handles) -> bool:
+        tol = max(1e-5, 0.5 / self.canvas.s)
+        for h in handles:
+            for pr in self.prims_of(h):
+                if any(q.distance(p) <= tol for _, q in prim_snaps(pr)):
+                    return True
+                q = nearest_on_prim(pr, p)
+                if q is not None and q.distance(p) <= tol:
+                    return True
+        return False
+
+    def _op(self, e, old, new):
+        op = ("attr", e, old, new)
+        self._apply(op, False)
+        if self.group is None:
+            self.group = []
+        self.group.append(op)
+
+    def _translate(self, ents, delta: Vec2):
+        m = Matrix44.translate(delta.x, delta.y, 0)
+        out = []
+        for e in ents:
+            try:
+                c = e.copy()
+                c.transform(m)
+            except Exception:
+                continue
+            self.msp.add_entity(c)
+            self.render_entity(c)
+            self.group.append(("add", c))
+            self.msp.unlink_entity(e)
+            self.remove_items(e.dxf.handle)
+            self.group.append(("del", e))
+            out.append(c)
+        return out
+
+    def _stretch(self, ents, p1: Vec2, u: Vec2, cur: float, val: float, delta: Vec2):
+        """p1 ile p2 arasındaki orta düzlemin p2 tarafında kalan noktaları delta kadar kaydırır."""
+        half = cur / 2
+
+        def side(q):
+            return (q - p1).dot(u) > half + 1e-9
+
+        if len(ents) == 1 and ents[0].dxftype() == "CIRCLE":
+            e = ents[0]
+            c, r, _, _ = arc_wcs(e)
+            f = val / cur
+            nc = p1 + (c - p1) * f
+            oc = Vec3(e.dxf.center)
+            ncx = -nc.x if is_flipped(e) else nc.x
+            self._op(e, {"center": oc, "radius": r}, {"center": Vec3(ncx, nc.y, oc.z), "radius": r * f})
+            return 1, 0
+
+        moved, fixed = PointSet(), PointSet()
+        arc_moves = set()
+        for e in ents:
+            if e.dxftype() == "ARC":
+                c, r, sa, ea = arc_wcs(e)
+                q0, q1 = c + Vec2.from_deg_angle(sa, r), c + Vec2.from_deg_angle(ea, r)
+                if side(c) or (side(q0) and side(q1)):
+                    arc_moves.add(e.dxf.handle)
+                    moved.add(q0)
+                    moved.add(q1)
+                else:
+                    fixed.add(q0)
+                    fixed.add(q1)
+
+        def moves(q):
+            if q in moved:
+                return True
+            if q in fixed:
+                return False
+            return side(q)
+
+        changed = skipped = 0
+        for e in ents:
+            t = e.dxftype()
+            dl = Vec2(-delta.x, delta.y) if is_flipped(e) else delta
+            if t == "LINE":
+                s, en = Vec3(e.dxf.start), Vec3(e.dxf.end)
+                ns = s + Vec3(delta.x, delta.y, 0) if moves(Vec2(s)) else s
+                ne = en + Vec3(delta.x, delta.y, 0) if moves(Vec2(en)) else en
+                if ns != s or ne != en:
+                    self._op(e, {"start": s, "end": en}, {"start": ns, "end": ne})
+                    changed += 1
+            elif t == "LWPOLYLINE":
+                old = [tuple(float(v) for v in p) for p in e.get_points("xyseb")]
+                wcs = lw_wcs(e)
+                new, ch = [], False
+                for (x, y, sw, ew, bl), (wx, wy, _) in zip(old, wcs):
+                    if moves(Vec2(wx, wy)):
+                        new.append((x + dl.x, y + dl.y, sw, ew, bl))
+                        ch = True
+                    else:
+                        new.append((x, y, sw, ew, bl))
+                if ch:
+                    self._op(e, {"_lwpoints": old}, {"_lwpoints": new})
+                    changed += 1
+            elif t in ("CIRCLE", "ARC"):
+                c, _, _, _ = arc_wcs(e)
+                if (t == "CIRCLE" and side(c)) or e.dxf.handle in arc_moves:
+                    oc = Vec3(e.dxf.center)
+                    self._op(e, {"center": oc}, {"center": oc + Vec3(dl.x, dl.y, 0)})
+                    changed += 1
+            else:
+                skipped += 1
+        return changed, skipped
+
+    def _update_assoc_dims(self, old_sn: PointSet, new_sn: PointSet, delta: Vec2, exclude):
+        n = 0
+        for e in list(self.msp.query("DIMENSION")):
+            h = e.dxf.handle
+            if h in exclude or h not in self.index or (e.dxf.dimtype & 0x0F) not in (0, 1):
+                continue
+            old, new = {}, {}
+            for k in ("defpoint2", "defpoint3"):
+                v = Vec3(e.dxf.get(k, (0, 0, 0)))
+                q = Vec2(v)
+                if q in old_sn and (q + delta) in new_sn and q not in new_sn:
+                    old[k] = v
+                    new[k] = Vec3(v.x + delta.x, v.y + delta.y, v.z)
+            if new:
+                try:
+                    self._op(e, old, new)
+                    n += 1
+                except Exception:
+                    traceback.print_exc()
+        return n
+
+    def drive_distance(self, p1: Vec2, p2: Vec2, u: Vec2, cur: float, val: float, use_selection=True, exclude=()):
+        """p1 sabit kalacak şekilde p2'nin nesnesini taşır/uzatır; ölçü val olur. Yeni p2'yi döndürür."""
+        delta = u * (val - cur)
+        if self.group is None:
+            self.group = []
+        sel = [self.doc.entitydb.get(h) for h in self.selection] if use_selection else []
+        sel = [e for e in sel if e is not None and e.dxf.handle not in exclude]
+        if sel:
+            ents, mode = sel, "move"
+        else:
+            h = self.entity_at_point(p2, exclude)
+            if not h:
+                self.msg("İkinci noktada taşınacak nesne bulunamadı.")
+                return None
+            grp = self.connected_group(h)
+            ents = [e for e in (self.doc.entitydb.get(x) for x in grp) if e is not None]
+            mode = "stretch" if self.point_on(p1, grp) else "move"
+        if mode == "stretch" and cur < 1e-9:
+            self.msg("Sıfır uzunluktaki ölçü uzatılamaz.")
+            return None
+        if mode == "stretch" and val <= 1e-9:
+            self.msg("Uzatma için ölçü sıfırdan büyük olmalı.")
+            return None
+        old_sn = snap_points(ents)
+        if mode == "move":
+            new_ents = self._translate(ents, delta)
+            self.msg(f"{len(new_ents)} nesne taşındı  (Δ = {fmt(delta.x, 4)}, {fmt(delta.y, 4)}).")
+        else:
+            changed, skipped = self._stretch(ents, p1, u, cur, val, delta)
+            new_ents = ents
+            self.msg(f"Kontur uzatıldı: {changed} nesne güncellendi" + (f", {skipped} nesne atlandı" if skipped else "") + ".")
+        new_sn = snap_points(new_ents)
+        ex = set(exclude) | {e.dxf.handle for e in new_ents}
+        k = self._update_assoc_dims(old_sn, new_sn, delta, ex)
+        if k:
+            self.msg(f"{k} bağlı ölçü güncellendi.")
+        self.selection = set()
+        self.set_modified()
+        return p2 + delta
+
+    def tag_driving(self, dim):
+        try:
+            if "KOLAYCAD" not in self.doc.appids:
+                self.doc.appids.new("KOLAYCAD")
+            dim.set_xdata("KOLAYCAD", [(1000, "DRIVE")])
+        except Exception:
+            traceback.print_exc()
+
+    @staticmethod
+    def is_driving(dim) -> bool:
+        try:
+            return dim.has_xdata("KOLAYCAD")
+        except Exception:
+            return False
+
+    def drive_dimension(self, e, val) -> bool:
+        """Var olan bir ölçünün değerini değiştirip geometriyi sürer."""
+        dt = e.dxf.dimtype & 0x0F
+        h = e.dxf.handle
+        if dt in (0, 1):
+            p1, p2 = Vec2(e.dxf.defpoint2), Vec2(e.dxf.defpoint3)
+            if dt == 0:
+                ax = Vec2.from_deg_angle(e.dxf.get("angle", 0.0))
+                diff = (p2 - p1).dot(ax)
+                u, cur = ax * (1 if diff >= 0 else -1), abs(diff)
+            else:
+                d = p2 - p1
+                if d.magnitude < 1e-12:
+                    return False
+                u, cur = d.normalize(), d.magnitude
+            np2 = self.drive_distance(p1, p2, u, cur, val, use_selection=False, exclude={h})
+            if np2 is None:
+                return False
+            v = Vec3(e.dxf.defpoint3)
+            self._op(e, {"defpoint3": v}, {"defpoint3": Vec3(np2.x, np2.y, v.z)})
+            return True
+        if dt in (3, 4):
+            a, b = Vec2(e.dxf.defpoint), Vec2(e.dxf.defpoint4)
+            if dt == 4:
+                c, r, nr = a, a.distance(b), val
+            else:
+                c, r, nr = a.lerp(b), a.distance(b) / 2, val / 2
+            if nr <= 1e-9:
+                return False
+            target = None
+            for ce in self.msp.query("CIRCLE ARC"):
+                cc, rr, _, _ = arc_wcs(ce)
+                if cc.distance(c) < 1e-4 and abs(rr - r) < 1e-4:
+                    target = ce
+                    break
+            if target is None:
+                self.msg("Bu ölçüye ait daire/yay bulunamadı.")
+                return False
+            if self.group is None:
+                self.group = []
+            self._op(target, {"radius": target.dxf.radius}, {"radius": nr})
+            va, vb = Vec3(e.dxf.defpoint), Vec3(e.dxf.defpoint4)
+            if dt == 4:
+                nb = c + (b - c).normalize(nr)
+                self._op(e, {"defpoint4": vb}, {"defpoint4": Vec3(nb.x, nb.y, vb.z)})
+            else:
+                na, nb = c + (a - c).normalize(nr), c + (b - c).normalize(nr)
+                self._op(e, {"defpoint": va, "defpoint4": vb},
+                         {"defpoint": Vec3(na.x, na.y, va.z), "defpoint4": Vec3(nb.x, nb.y, vb.z)})
+            self.msg(f"Yarıçap {fmt(r, 4)} → {fmt(nr, 4)}")
+            return True
+        return False
+
+    def edit_dimension(self, e):
+        dt = e.dxf.dimtype & 0x0F
+        cur_text = e.dxf.get("text", "<>") or "<>"
+        try:
+            mv = e.get_measurement()
+        except Exception:
+            mv = None
+        if dt not in (0, 1, 3, 4) or not isinstance(mv, (int, float)):
+            v, ok = qw.QInputDialog.getText(self, "Ölçü yazısı",
+                                            "Ölçü yazısı ( <> = ölçülen değer, örn: %%c<> veya <> H7 ):", text=cur_text)
+            if ok:
+                self._attr_change(e, {"text": cur_text}, {"text": v or "<>"})
+            return
+        dlg = DimEditDialog(self, float(mv), cur_text, max(self.dim_dec(), 3), self.is_driving(e))
+        if dlg.exec() != qw.QDialog.Accepted:
+            return
+        self.close_group()
+        self.group = []
+        if dlg.drive() and abs(dlg.value() - mv) > 1e-9:
+            if not self.drive_dimension(e, dlg.value()):
+                self.msg("Ölçü sürülemedi.")
+            elif not self.is_driving(e):
+                self.tag_driving(e)
+        if dlg.text() != cur_text:
+            self._op(e, {"text": cur_text}, {"text": dlg.text() or "<>"})
+        self.close_group()
+        self.after_change()
+
     def apply_prop(self, attr, value):
         ents = [self.doc.entitydb.get(h) for h in self.selection]
         ents = [e for e in ents if e is not None]
@@ -2327,12 +3279,7 @@ class MainWindow(qw.QMainWindow):
             if dlg.exec() == qw.QDialog.Accepted:
                 self._attr_change(e, {"_mtext": e.text}, {"_mtext": "\\P".join(dlg.text().split("\n"))})
         elif t == "DIMENSION":
-            cur = e.dxf.get("text", "<>")
-            v, ok = qw.QInputDialog.getText(self, "Ölçü yazısı",
-                                            "Ölçü yazısı ( <> = ölçülen değer, örn: %%c<> veya <> H7 ):",
-                                            text=cur or "<>")
-            if ok:
-                self._attr_change(e, {"text": cur}, {"text": v or "<>"})
+            self.edit_dimension(e)
         else:
             self.msg("Bu nesne metin değil.")
 
@@ -2572,6 +3519,8 @@ class MainWindow(qw.QMainWindow):
             h = self.pick_at(ev.position())
             if h:
                 self.cmd.pick(h, cv.to_world(ev.position()))
+            else:
+                self.cmd.pick_empty(cv.to_world(ev.position()))
             self.update_prompt()
             return
         # selection (idle or selecting_for)
@@ -2657,7 +3606,7 @@ class MainWindow(qw.QMainWindow):
             m.addSeparator()
             m.addAction("Seçimi kaldır", lambda: self.set_selection([]))
         else:
-            for k in ("line", "pline", "circle", "dimlin", "zoomext", "selall"):
+            for k in ("line", "pline", "circle", "trim", "smartdim", "dimlin", "zoomext", "selall"):
                 m.addAction(self.A[k])
         m.exec(gpos)
 
@@ -3019,8 +3968,12 @@ class MainWindow(qw.QMainWindow):
     def show_help(self):
         qw.QMessageBox.information(self, "Kısayollar", """
 <b>Çizim:</b> L çizgi · PL çoklu çizgi · REC dikdörtgen · C daire · A yay · T metin<br>
-<b>Ölçü:</b> DLI doğrusal · DAL hizalı · DRA yarıçap · DDI çap · DAN açı · D ölçü ayarları<br>
-<b>Değiştir:</b> M taşı · CO kopyala · RO döndür · SC ölçekle · MI ayna · O ötele · E sil · X patlat<br>
+<b>Ölçü:</b> SD akıllı (sürücü) ölçü · DLI doğrusal · DAL hizalı · DRA yarıçap · DDI çap · DAN açı · D ölçü ayarları<br>
+<b>Değiştir:</b> M taşı · CO kopyala · RO döndür · SC ölçekle · MI ayna · O ötele · TR buda · E sil · X patlat<br>
+<b>TR Buda:</b> Silinecek parçaya tıklayın (kırmızı önizleme). Boş yere tıklayıp ikinci nokta ile çit çizerseniz çitin kestiği tüm parçalar budanır. G = son budamayı geri al.<br>
+<b>SD Akıllı ölçü:</b> 1) sabit referans noktası 2) taşınacak nesnedeki nokta 3) ölçü konumu (H = hizalı) 4) değer.
+Nesneler ayrıysa 2. nesne ve bağlı konturu taşınır; ikisi aynı konturdaysa kontur uzatılır/kısaltılır.
+Önceden nesne seçerseniz seçili nesneler taşınır. Ölçüye çift tıklayıp değeri değiştirerek geometriyi yeniden sürebilirsiniz (yarıçap/çap dahil).<br>
 <b>Diğer:</b> DI mesafe · Z tümünü göster · U geri al<br><br>
 <b>Nokta girişi:</b> 100,50 (mutlak) · @20,0 (göreli) · @50&lt;45 (kutupsal) · sadece sayı = imleç yönünde mesafe<br>
 <b>Fare:</b> Tekerlek yakınlaştır · Orta tuş sürükle kaydır · Orta tuş çift tık tümünü göster · Sağ tık = Enter<br>
